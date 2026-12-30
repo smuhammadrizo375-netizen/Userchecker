@@ -1,0 +1,175 @@
+import asyncio
+import html
+import os
+import re
+import time
+
+import aiohttp
+from aiohttp import web
+from telethon import TelegramClient, errors
+from telethon.sessions import StringSession
+from telethon.tl.functions.contacts import ResolveUsernameRequest
+
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
+
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{3,31}$")
+STATUS_RE = re.compile(r'tm-section-header-status[^"]*">\s*([^<]+?)\s*<')
+CACHE = {}  # username -> (vaqt, natija)
+
+tg = TelegramClient(StringSession(), API_ID, API_HASH, flood_sleep_threshold=0)
+http: aiohttp.ClientSession
+
+
+async def call(method, **data):
+    async with http.post(API + method, json=data) as r:
+        res = await r.json()
+    if not res.get("ok"):
+        print(method, "xato:", res.get("description"))
+    return res
+
+
+async def fragment_status(name):
+    """Fragmentdagi holat: 'for sale', 'on auction', 'sold', ... yoki None."""
+    try:
+        async with http.get(
+            f"https://fragment.com/username/{name}",
+            allow_redirects=False,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=aiohttp.ClientTimeout(total=5),
+        ) as r:
+            if r.status != 200:
+                return None
+            found = STATUS_RE.search(await r.text())
+            return found.group(1).lower() if found else None
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None
+
+
+async def telegram_taken(name):
+    """True - band, False - topilmadi, None - tekshirib bo'lmadi."""
+    try:
+        await tg(ResolveUsernameRequest(name))
+        return True
+    except errors.UsernameNotOccupiedError:
+        return False
+    except errors.FloodWaitError as e:
+        print("FloodWait:", e.seconds)
+        return None
+    except Exception as e:
+        print("Telegram xato:", type(e).__name__)
+        return None
+
+
+async def check(name):
+    hit = CACHE.get(name)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+
+    frag, taken = await asyncio.gather(fragment_status(name), telegram_taken(name))
+
+    if frag in ("for sale", "on auction", "available"):
+        result = ("sale", taken is True)
+    elif taken:
+        result = ("taken", True)
+    elif frag in ("sold", "taken"):
+        result = ("taken", False)
+    elif taken is None:
+        return ("error", False)
+    elif len(name) < 5:
+        result = ("closed", False)
+    else:
+        result = ("free", False)
+
+    if len(CACHE) > 5000:
+        CACHE.clear()
+    CACHE[name] = (time.time(), result)
+    return result
+
+
+def keyboard(name, state, has_owner):
+    rows = []
+    if has_owner:
+        rows.append([{"text": "👤 Egasini ko‘rish", "url": f"https://t.me/{name}", "style": "danger"}])
+    if state == "sale":
+        rows.append([{"text": "💎 Fragmentda ko‘rish", "url": f"https://fragment.com/username/{name}", "style": "primary"}])
+    rows.append([{"text": "🔍 Boshqa username qidirish", "callback_data": "again", "style": "success"}])
+    return {"inline_keyboard": rows}
+
+
+TEXTS = {
+    "free": "✅ <b>BO‘SH</b>\n\nBu username’ni olishga urinib ko‘rishingiz mumkin.",
+    "taken": "⛔️ <b>BAND</b>\n\nBu username egallangan.",
+    "sale": "💎 <b>SOTUVDA</b>\n\nBu username Fragment’da sotilmoqda.",
+    "closed": "🔒 <b>OLIB BO‘LMAYDI</b>\n\n4 belgili username’lar faqat Fragment orqali beriladi.",
+    "error": "⚠️ Hozir tekshirib bo‘lmadi. Birozdan keyin qayta urinib ko‘ring.",
+}
+
+
+async def handle(update):
+    if cb := update.get("callback_query"):
+        await call("answerCallbackQuery", callback_query_id=cb["id"])
+        if msg := cb.get("message"):
+            await call("sendMessage", chat_id=msg["chat"]["id"], text="✍️ Username yuboring:")
+        return
+
+    msg = update.get("message")
+    if not msg or "text" not in msg or msg["chat"]["type"] != "private":
+        return
+    chat, text = msg["chat"]["id"], msg["text"].strip()
+
+    if text.startswith("/"):
+        await call("sendMessage", chat_id=chat, parse_mode="HTML",
+                   text="👋 <b>Username tekshiruvchi bot</b>\n\n"
+                        "Username yuboring, men uning bo‘sh, band yoki sotuvda ekanini aytaman.\n\n"
+                        "Masalan: <code>@angel</code>")
+        return
+
+    name = re.sub(r"^(https?://)?(t\.me/)?@?", "", text.lower()).rstrip("/")
+    if not NAME_RE.match(name):
+        await call("sendMessage", chat_id=chat,
+                   text="❗️ Noto‘g‘ri username. 4–32 belgi: lotin harflari, raqam va _ (harf bilan boshlanadi).")
+        return
+
+    await call("sendChatAction", chat_id=chat, action="typing")
+    state, has_owner = await check(name)
+    await call("sendMessage", chat_id=chat, parse_mode="HTML",
+               text=f"🔎 <b>@{html.escape(name)}</b>\n\n{TEXTS[state]}",
+               reply_markup=keyboard(name, state, has_owner))
+
+
+async def main():
+    global http
+    http = aiohttp.ClientSession()
+
+    # Render uchun kichik web-server
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="OK"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 10000))).start()
+
+    await tg.start(bot_token=BOT_TOKEN)
+    await call("deleteWebhook")
+    print("Bot ishga tushdi")
+
+    offset, tasks = 0, set()
+    while True:
+        try:
+            res = await call("getUpdates", offset=offset, timeout=30)
+            if not res.get("ok"):
+                await asyncio.sleep(3)
+            for update in res.get("result", []):
+                offset = update["update_id"] + 1
+                task = asyncio.create_task(handle(update))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            print("Tarmoq xatosi:", type(e).__name__)
+            await asyncio.sleep(3)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
